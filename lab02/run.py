@@ -233,6 +233,224 @@ def part2_tokens(text: str, tokenizer) -> dict:
     return result
 
 
+# ------------------------------------------------ часть 3: векторы и поиск
+
+def select_paragraphs(text: str, limit: int) -> list:
+    """Абзацы по переводам строки, от 40 до 120 слов; слова считаем по тексту в нижнем регистре."""
+    out = []
+    for line in text.splitlines():
+        para = line.strip()
+        if not para:
+            continue
+        n_words = len(WORD_RE.findall(para.lower().replace("ё", "е")))
+        if 40 <= n_words <= 120:
+            out.append(para)
+            if len(out) >= limit:
+                break
+    return out
+
+
+def mean_pool(hidden, mask):
+    import torch
+
+    m = mask.unsqueeze(-1).to(hidden.dtype)
+    return (hidden * m).sum(1) / m.sum(1).clamp(min=1)
+
+
+def encode_qwen(model, tokenizer, texts, device, batch_size=8):
+    """Возвращает (static, contextual): среднее входных эмбеддингов и среднее последнего слоя."""
+    import torch
+
+    emb_layer = model.get_input_embeddings()
+    static, contextual = [], []
+    with torch.no_grad():
+        for i in range(0, len(texts), batch_size):
+            batch = texts[i:i + batch_size]
+            enc = tokenizer(batch, return_tensors="pt", padding=True,
+                            truncation=True, max_length=512).to(device)
+            out = model(**enc, output_hidden_states=True)
+            inp = emb_layer(enc["input_ids"])
+            static.append(mean_pool(inp, enc["attention_mask"]).cpu())
+            contextual.append(mean_pool(out.hidden_states[-1], enc["attention_mask"]).cpu())
+    return torch.cat(static), torch.cat(contextual)
+
+
+def encode_e5(model, tokenizer, texts, device, prefix, batch_size=16):
+    import torch
+
+    prefixed = [prefix + t for t in texts]
+    vectors = []
+    with torch.no_grad():
+        for i in range(0, len(prefixed), batch_size):
+            enc = tokenizer(prefixed[i:i + batch_size], return_tensors="pt", padding=True,
+                            truncation=True, max_length=512).to(device)
+            out = model(**enc)
+            vectors.append(mean_pool(out.last_hidden_state, enc["attention_mask"]).cpu())
+    return torch.cat(vectors)
+
+
+def top_k_indices(query_vecs, doc_vecs, k: int):
+    import torch
+
+    q = torch.nn.functional.normalize(query_vecs, dim=1)
+    d = torch.nn.functional.normalize(doc_vecs, dim=1)
+    sims = q @ d.T
+    values, indices = sims.topk(k, dim=1)
+    return indices.tolist(), values.tolist()
+
+
+def part3_search(text: str, n_paragraphs: int) -> dict:
+    import torch
+    from transformers import AutoModel, AutoModelForCausalLM, AutoTokenizer
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    paragraphs = select_paragraphs(text, n_paragraphs)
+    print(f"  абзацев {len(paragraphs)}", flush=True)
+
+    tokenizer = AutoTokenizer.from_pretrained(MODEL)
+    model = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.float32).to(device).eval()
+    static_doc, contextual_doc = encode_qwen(model, tokenizer, paragraphs, device)
+    query_texts = [q for q, _ in QUERIES]
+    static_q, contextual_q = encode_qwen(model, tokenizer, query_texts, device)
+    del model
+
+    e5_tokenizer = AutoTokenizer.from_pretrained(E5)
+    e5_model = AutoModel.from_pretrained(E5).to(device).eval()
+    e5_doc = encode_e5(e5_model, e5_tokenizer, paragraphs, device, "passage: ")
+    e5_q = encode_e5(e5_model, e5_tokenizer, query_texts, device, "query: ")
+    del e5_model
+
+    tops = {}
+    for name, qv, dv in (("static", static_q, static_doc),
+                         ("contextual", contextual_q, contextual_doc),
+                         ("e5", e5_q, e5_doc)):
+        tops[name] = top_k_indices(qv, dv, K)[0]
+
+    queries_out = []
+    hits = Counter()
+    for i, (query, phrase) in enumerate(QUERIES):
+        ids = [j for j, p in enumerate(paragraphs) if phrase in p]
+        answer_id = ids[0] if ids else None
+        entry = {"query": query, "answer_phrase": phrase, "answer_id": answer_id, "top": {}}
+        for name in ("static", "contextual", "e5"):
+            entry["top"][name] = tops[name][i]
+            if answer_id is not None and answer_id in tops[name][i]:
+                hits[name] += 1
+        queries_out.append(entry)
+
+    n = len(QUERIES)
+    recall = {name: round(hits[name] / n, 4) for name in ("static", "contextual", "e5")}
+    print(f"  recall@5: {recall}", flush=True)
+    return {
+        "paragraphs": [{"id": i, "text": p} for i, p in enumerate(paragraphs)],
+        "search": {"k": K, "n_paragraphs": len(paragraphs),
+                   "queries": queries_out, "recall_at_k": recall},
+    }
+
+
+# ------------------------------------------------------- часть 4: внимание
+
+def token_positions(tokenizer, sentence: str, word: str):
+    """Позиции токенов, из которых собрано слово: по смещениям символов в предложении."""
+    enc = tokenizer(sentence, return_offsets_mapping=True, add_special_tokens=False)
+    offsets = enc["offset_mapping"]
+    start = sentence.lower().find(word.lower())
+    if start < 0:
+        return []
+    end = start + len(word)
+    return [i for i, (a, b) in enumerate(offsets) if a < end and b > start and b > a]
+
+
+def part4_attention(text: str, lengths: list, device: str) -> dict:
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(MODEL)
+    model = AutoModelForCausalLM.from_pretrained(
+        MODEL, dtype=torch.float32, attn_implementation="eager"
+    ).to(device).eval()
+    # 4а: строка внимания последнего токена местоимения «его» на «пациента»
+    enc = tokenizer(ATTENTION_SENTENCE, return_tensors="pt", add_special_tokens=False).to(device)
+    tokens = tokenizer.convert_ids_to_tokens(enc["input_ids"][0])
+    pronoun_pos = token_positions(tokenizer, ATTENTION_SENTENCE, "его")
+    antecedent_pos = token_positions(tokenizer, ATTENTION_SENTENCE, "пациента")
+    with torch.no_grad():
+        out = model(**enc, output_attentions=True)
+
+    best = (-1.0, 0, 0, None)
+    n_layers = len(out.attentions)
+    n_heads = out.attentions[0].shape[1]
+    for layer in range(n_layers):
+        att = out.attentions[layer][0]           # (heads, seq, seq)
+        for head in range(n_heads):
+            row = att[head, pronoun_pos[-1]]
+            share = float(row[antecedent_pos].sum())
+            if share > best[0]:
+                best = (share, layer, head, row)
+    share, best_layer, best_head, row = best
+    weights = [round(float(x), 8) for x in row]
+    print(f"  4а: лучший слой {best_layer}, голова {best_head}, доля {share:.4f}", flush=True)
+
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, ax = plt.subplots(figsize=(10, 4))
+    ax.bar(range(len(tokens)), weights, color="#4c72b0")
+    for i in antecedent_pos:
+        ax.patches[i].set_color("#c44e52")
+    ax.set_xticks(range(len(tokens)))
+    ax.set_xticklabels([t.replace(" ", "␣") for t in tokens], rotation=60, ha="right", fontsize=8)
+    ax.set_ylabel("вес внимания")
+    ax.set_title(f"Строка внимания «его», слой {best_layer}, голова {best_head}, "
+                 f"доля на «пациента» {share:.3f}")
+    fig.tight_layout()
+    fig.savefig(ARTIFACTS / "attention_map.png", dpi=150)
+    plt.close(fig)
+
+    # 4б: размывание инструкции с ростом контекста
+    # Наполнитель — связный кусок корпуса (слова 20000–30000), чтобы вход был текстом, а не обрывком.
+    filler_words = WORD_RE.findall(normalize(text))[20000:30000]
+    filler = " ".join(filler_words)
+    prefix = tokenizer(INSTRUCTION + "\n", add_special_tokens=False)["input_ids"]
+    filler_ids = tokenizer(filler, add_special_tokens=False)["input_ids"]
+    rows = []
+    for ctx_len in lengths:
+        ids = prefix + filler_ids[: ctx_len - len(prefix)]
+        assert len(ids) == ctx_len, (len(ids), ctx_len)
+        inp = torch.tensor([ids], device=device)
+        with torch.no_grad():
+            o = model(inp, output_attentions=True)
+        # строка последнего токена, среднее по слоям и головам
+        att = torch.stack([a[0, :, -1, :] for a in o.attentions])   # (layers, heads, seq)
+        row = att.mean(dim=(0, 1))
+        sink = float(row[0])
+        share_instr = float(row[1:len(prefix)].sum())
+        uniform = (len(prefix) - 1) / len(ids)
+        rows.append({
+            "context_len": ctx_len,
+            "instruction_len": len(prefix) - 1,
+            "share_on_instruction": round(share_instr, 5),
+            "sink_share": round(sink, 5),
+            "uniform_share": round(uniform, 5),
+        })
+        print(f"  4б: {ctx_len} токенов, инструкция {share_instr:.4f}, сток {sink:.4f}", flush=True)
+
+    return {
+        "attention_map": {
+            "sentence": ATTENTION_SENTENCE,
+            "tokens": tokens,
+            "pronoun_pos": pronoun_pos,
+            "antecedent_pos": antecedent_pos,
+            "best_layer": best_layer,
+            "best_head": best_head,
+            "weights": weights,
+            "share_on_antecedent": round(share, 4),
+        },
+        "dilution": rows,
+    }
+
+
 # ------------------------------------------------------------------- запись
 
 def write_json(path: Path, payload) -> None:
@@ -258,7 +476,10 @@ def main() -> None:
     from transformers import AutoTokenizer
 
     torch.manual_seed(0)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
     num_merges = 200 if args.fast else 1500
+    n_paragraphs = 60 if args.fast else 500
+    lengths = [64, 256, 768] if args.fast else [128, 512, 1024]
 
     text = load_corpus()
     normalized = normalize(text)
@@ -269,6 +490,16 @@ def main() -> None:
     print("часть 2: токенизатор Qwen3", flush=True)
     write_json(ARTIFACTS / "tokens_per_word.json",
                part2_tokens(normalized, AutoTokenizer.from_pretrained(MODEL)))
+
+    print("часть 3: векторы и поиск", flush=True)
+    found = part3_search(text, n_paragraphs)
+    write_json(ARTIFACTS / "paragraphs.json", found["paragraphs"])
+    write_json(ARTIFACTS / "search.json", found["search"])
+
+    print("часть 4: внимание", flush=True)
+    attention = part4_attention(text, lengths, device)
+    write_json(ARTIFACTS / "attention_map.json", attention["attention_map"])
+    write_dilution(attention["dilution"])
 
     print("готово, артефакты в", ARTIFACTS, flush=True)
 
